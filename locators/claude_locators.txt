@@ -16,6 +16,7 @@ claude_chat_send_button = page.get_by_test_id("chat-input-send")
 
 # --- Generation monitoring ---
 claude_stop_response_button = page.get_by_role("button", name="Stop response")
+claude_stop_response_button_testid = page.get_by_test_id("chat-input-stop")
 
 # --- Login verification ---
 claude_user_menu_button = page.get_by_test_id("user-menu-button")

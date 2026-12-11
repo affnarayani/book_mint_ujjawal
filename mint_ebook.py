@@ -214,29 +214,56 @@ def update_ebook_status(claude_url: str = None, title: str = None, ebook_downloa
 # =========================
 # HELPER FUNCTIONS FOR PAGE INTERACTION
 # =========================
-def check_token_exhausted(page, loc) -> bool:
-    """Checks if any token limit error is visible on screen."""
+def check_token_exhausted(page, loc, is_fresh_run: bool = False, topic_title: str = "") -> bool:
+    """Checks if any token limit error is visible on screen.
+    Returns True only when exhausted and no Continue button is available (should exit).
+    Returns False when not exhausted, or when exhausted but Continue button was clicked to resume.
+    """
     major_wait()
 
-    out_of_free = smart_is_visible(page, loc.claude_out_of_free_messages_text, "out of free messages text")
+    # Token exhausted signal only within the transcript-list area.
+    transcript_list = loc.claude_out_of_free_messages_text  # [data-testid="transcript-list"]
+    try:
+        out_of_free = (
+            transcript_list.get_by_text("You are out of free messages(").count() > 0
+            and transcript_list.get_by_text("You are out of free messages(").first.is_visible()
+        )
+    except Exception:
+        out_of_free = False
 
-    if out_of_free:
-        print("[ALERT] Token limit signal detected!", flush=True)
-        return True
+    if not out_of_free:
+        return False
 
-    return False
+    print("[ALERT] Token limit signal detected!", flush=True)
+
+    try:
+        continue_visible = loc.claude_continue_button.count() > 0 and loc.claude_continue_button.first.is_visible()
+    except Exception:
+        continue_visible = False
+
+    if continue_visible:
+        print("[STEP] 'Continue' button detected alongside token limit. Clicking Continue first...", flush=True)
+        try:
+            loc.claude_continue_button.first.click(timeout=5000)
+            minor_wait()
+        except Exception as click_err:
+            print(f"[WARN] Could not click Continue button: {click_err}", flush=True)
+        return False
+
+    if is_fresh_run:
+        current_url = page.url
+        if _is_real_session_url(current_url):
+            print(f"[INFO] Updating status file before exiting due to token exhaustion: URL={current_url}, Title={topic_title}", flush=True)
+            update_ebook_status(claude_url=current_url, title=topic_title)
+    print("[EXIT] Token exhausted. Exiting with sys.exit(0)...", flush=True)
+    sys.exit(0)
 
 
 def wait_for_stop_button_to_disappear(page, loc, is_fresh_run: bool = False, topic_title: str = ""):
     """Infinitely waits while the Stop response button is visible."""
     print("[STEP] Waiting for output generation to complete (infinitely monitoring stop button)...", flush=True)
     while True:
-        if check_token_exhausted(page, loc):
-            if is_fresh_run:
-                current_url = page.url
-                if _is_real_session_url(current_url):
-                    print(f"[INFO] Updating status file before exiting due to token exhaustion: URL={current_url}, Title={topic_title}", flush=True)
-                    update_ebook_status(claude_url=current_url, title=topic_title)
+        if check_token_exhausted(page, loc, is_fresh_run=is_fresh_run, topic_title=topic_title):
             print("[EXIT] Token exhausted during generation process. Exiting with sys.exit(0)...", flush=True)
             sys.exit(0)
 
@@ -342,12 +369,7 @@ def run():
             print(f"[WARN] Could not click 'Accept all cookies': {cookie_err}", flush=True)
 
         # Token exhaust check right after navigation
-        if check_token_exhausted(page, loc):
-            if is_fresh_run:
-                current_url = page.url
-                if _is_real_session_url(current_url):
-                    print(f"[INFO] Updating status file before initial exit: URL={current_url}, Title={topic_title}", flush=True)
-                    update_ebook_status(claude_url=current_url, title=topic_title)
+        if check_token_exhausted(page, loc, is_fresh_run=is_fresh_run, topic_title=topic_title):
             print("[EXIT] Token limit reached immediately upon load. Exiting with sys.exit(0)...", flush=True)
             sys.exit(0)
 
@@ -373,58 +395,68 @@ def run():
             loc.claude_download_label_button
         )
         continue_button_locator = loc.claude_continue_button
+        file_card_open_locator = page.get_by_test_id("file-card-open")
+
+        ebook_dir = ROOT_DIR / PATHS_CFG["ebook_dir"]
+        ebook_dir.mkdir(parents=True, exist_ok=True)
+        target_path = ebook_dir / "ebook.pdf"
+
+        def attempt_download() -> bool:
+            """Open the file card (if visible) and download the ebook PDF."""
+            print("[STEP] Opening file card before download...", flush=True)
+            try:
+                if file_card_open_locator.count() > 0 and file_card_open_locator.first.is_visible():
+                    file_card_open_locator.first.click(timeout=5000)
+                    minor_wait()
+                    print("[OK] File card opened.", flush=True)
+            except Exception as card_err:
+                print(f"[WARN] Could not open file card: {card_err}", flush=True)
+
+            print("[STEP] Downloading ebook PDF...", flush=True)
+            vision_locator, _ = vision_resolve(page, "transcript download button")
+            download_locator = vision_locator or download_button_locator
+            with page.expect_download(timeout=120000) as download_info:
+                download_locator.first.click()
+
+            download = download_info.value
+            download.save_as(target_path)
+            print(f"[SUCCESS] Ebook saved successfully to: {target_path}", flush=True)
+            minor_wait()
+
+            # Update status
+            if is_fresh_run:
+                current_url = page.url
+                if _is_real_session_url(current_url):
+                    update_ebook_status(claude_url=current_url, title=topic_title, ebook_downloaded=True)
+                else:
+                    print("[WARN] Downloaded URL is not a real session (still 'new'); skipping status URL update.", flush=True)
+                    update_ebook_status(title=topic_title, ebook_downloaded=True)
+            else:
+                update_ebook_status(ebook_downloaded=True)
+            return True
 
         while True:
-            if check_token_exhausted(page, loc):
-                if is_fresh_run:
-                    current_url = page.url
-                    if _is_real_session_url(current_url):
-                        print(f"[INFO] Updating status file before loop exit: URL={current_url}, Title={topic_title}", flush=True)
-                        update_ebook_status(claude_url=current_url, title=topic_title)
+            # File card visible takes priority: open card and download directly,
+            # skipping token-exhausted check and continue button check.
+            try:
+                card_visible = file_card_open_locator.count() > 0 and file_card_open_locator.first.is_visible()
+            except Exception:
+                card_visible = False
+
+            if card_visible:
+                print("[STEP] File card visible. Opening card and downloading content...", flush=True)
+                attempt_download()
+                break
+
+            # Token exhausted check (only when no file card visible)
+            if check_token_exhausted(page, loc, is_fresh_run=is_fresh_run, topic_title=topic_title):
                 print("[EXIT] Token limit reached. Exiting with sys.exit(0)...", flush=True)
                 sys.exit(0)
 
             download_visible = smart_is_visible(page, download_button_locator, "transcript download button")
             if download_visible:
                 print("[SUCCESS] Download button located!", flush=True)
-
-                # Ensure target directory exists
-                ebook_dir = ROOT_DIR / PATHS_CFG["ebook_dir"]
-                ebook_dir.mkdir(parents=True, exist_ok=True)
-                target_path = ebook_dir / "ebook.pdf"
-
-                print("[STEP] Downloading ebook PDF...", flush=True)
-                # Open the file card before clicking download
-                file_card_open = page.get_by_test_id("file-card-open")
-                try:
-                    if file_card_open.count() > 0 and file_card_open.first.is_visible():
-                        print("[STEP] Opening file card before download...", flush=True)
-                        file_card_open.first.click(timeout=5000)
-                        minor_wait()
-                        print("[OK] File card opened.", flush=True)
-                except Exception as card_err:
-                    print(f"[WARN] Could not open file card: {card_err}", flush=True)
-
-                vision_locator, _ = vision_resolve(page, "transcript download button")
-                download_locator = vision_locator or download_button_locator
-                with page.expect_download(timeout=120000) as download_info:
-                    download_locator.first.click()
-
-                download = download_info.value
-                download.save_as(target_path)
-                print(f"[SUCCESS] Ebook saved successfully to: {target_path}", flush=True)
-                minor_wait()
-
-                # Update status
-                if is_fresh_run:
-                    current_url = page.url
-                    if _is_real_session_url(current_url):
-                        update_ebook_status(claude_url=current_url, title=topic_title, ebook_downloaded=True)
-                    else:
-                        print("[WARN] Downloaded URL is not a real session (still 'new'); skipping status URL update.", flush=True)
-                        update_ebook_status(title=topic_title, ebook_downloaded=True)
-                else:
-                    update_ebook_status(ebook_downloaded=True)
+                attempt_download()
                 break
 
             # Check Continue button or send fallback continuation prompt
